@@ -146,7 +146,9 @@ def test_attention_residual_within_rounding_and_row_invariant(n, q):
     states.append(mx.random.normal((1, rows, H), key=mx.random.key(9)))        # the fp32 partial
     query = mx.random.normal((H,) if q == 1 else (q, H), key=mx.random.key(10))
     got = F.fused_attention_residual(states, query)
-    ref = _attention_residual(mx.stack(states, axis=-2), query)
+    # Run the fp32 reference on CPU so Apple M5 (g17) reduced-precision NAX matmuls do not skew it.
+    with mx.stream(mx.cpu):
+        ref = _attention_residual(mx.stack(states, axis=-2), query)
     assert got.shape == ref.shape == (1, rows, q, H) and got.dtype == mx.float32
     assert _rel(got, ref) < 1e-5
     alone = mx.concatenate([F.fused_attention_residual([s[:, i:i + 1] for s in states], query)
@@ -197,8 +199,10 @@ def _attention_fp32(attn, q, k, v, r, rel_t, sinks, gate):
     mask = F.fused_mask(r, rel_t, sinks, keys, attn.sliding, attn.rel_extent)
     kf = mx.repeat(mx.concatenate([k, zero], axis=2), g, axis=1).astype(mx.float32)
     vf = mx.repeat(mx.concatenate([v, zero], axis=2), g, axis=1).astype(mx.float32)
-    scores = (q.transpose(0, 2, 1, 3).astype(mx.float32) @ kf.swapaxes(-1, -2)) * hd ** -0.5
-    out = mx.softmax(scores + mask.astype(mx.float32), axis=-1) @ vf
+    # Run the fp32 reference matmuls on CPU so Apple M5 (g17) NAX precision does not skew the oracle.
+    with mx.stream(mx.cpu):
+        scores = (q.transpose(0, 2, 1, 3).astype(mx.float32) @ kf.swapaxes(-1, -2)) * hd ** -0.5
+        out = mx.softmax(scores + mask.astype(mx.float32), axis=-1) @ vf
     return F._gated(out.astype(mx.bfloat16).transpose(0, 2, 1, 3).reshape(1, rows, -1), gate)
 
 
