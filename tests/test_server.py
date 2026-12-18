@@ -133,6 +133,43 @@ def test_chat_non_stream(server):
     assert "x_mlx_dspark" in c
 
 
+def test_prompt_tokenizer_only_handles_input(holder_server):
+    holder, base = holder_server
+    eng = holder._engine
+    stock = eng.tokenizer
+
+    class PromptOnly:
+        chat_template = "test"
+
+        def apply_chat_template(self, messages, **kwargs):
+            assert messages[-1]["content"] == "hi"
+            return [41, 42]
+
+        def encode(self, text):
+            assert text == "hi"
+            return [43]
+
+    eng.prompt_tokenizer = PromptOnly()
+    messages = [{"role": "user", "content": "hi"}]
+    for path, body in [
+        ("/v1/chat/completions", {"messages": messages}),
+        ("/v1/messages", {"messages": messages, "max_tokens": 8}),
+        ("/v1/responses", {"input": "hi"}),
+    ]:
+        _post(base, path, {"model": "x", **body})
+        assert eng.calls[-1]["prompt_ids"] == [41, 42]
+    count = _post(base, "/v1/messages/count_tokens", {"model": "x", "messages": messages})
+    assert count["input_tokens"] == 2
+    _post(base, "/v1/completions", {"model": "x", "prompt": "hi"})
+    assert eng.calls[-1]["prompt_ids"] == [43]
+    assert eng.tokenizer is stock
+
+    # A new model must not inherit the previous model's adapter.
+    holder._engine = _CloseableEngine()
+    _post(base, "/v1/completions", {"model": "x", "prompt": "hi"})
+    assert holder._engine.calls[-1]["prompt_ids"] == holder.tokenizer.encode("hi")
+
+
 def test_chat_stream_sse(server):
     _, base = server
     sse = _post(base, "/v1/chat/completions",
