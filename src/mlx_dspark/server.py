@@ -433,6 +433,10 @@ class Engine:
     ):
         self.target = target
         self.tokenizer = tokenizer
+        # Python embedders may set this after load, before serving. The adapter must
+        # be thread-safe and produce identical prompt IDs (including chat templates
+        # and added tokens). Keep decoding and generation on the loaded tokenizer.
+        self.prompt_tokenizer = None
         self.drafter = drafter
         self.mode = mode
         self.model_id = model_id
@@ -2601,6 +2605,11 @@ def make_handler(engine: Engine, api_key: str | None):
     """Build a request-handler class bound to this engine (needed since BaseHTTPRequestHandler
     is instantiated per-connection by the server and can't take extra constructor args)."""
 
+    def prompt_tokenizer():
+        # Resolve on each request so a hot-swap cannot reuse the old model's adapter.
+        adapter = getattr(engine, "prompt_tokenizer", None)
+        return engine.tokenizer if adapter is None else adapter
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "mlx-dspark"
@@ -3125,7 +3134,7 @@ def make_handler(engine: Engine, api_key: str | None):
                 except ValueError as e:
                     return self._send_error(400, str(e))
             try:
-                prompt_ids = encode_messages(engine.tokenizer,
+                prompt_ids = encode_messages(prompt_tokenizer(),
                                              [{"role": "user", "content": prompt}],
                                              **template_kwargs)
             except Exception as e:  # noqa: BLE001
@@ -3347,7 +3356,7 @@ def make_handler(engine: Engine, api_key: str | None):
                 tkw["tools"] = req["tools"]
             try:
                 prompt_ids = encode_messages(
-                    engine.tokenizer, normalize_tool_messages(messages), **tkw)
+                    prompt_tokenizer(), normalize_tool_messages(messages), **tkw)
             except Exception as e:  # noqa: BLE001 — any template failure is a 400, not a crash
                 return self._send_error(400, f"could not apply chat template: {e}")
             self._run(req, prompt_ids, chat=True)
@@ -3358,7 +3367,7 @@ def make_handler(engine: Engine, api_key: str | None):
                 prompt = prompt[0] if prompt else ""
             if not isinstance(prompt, str):
                 return self._send_error(400, "'prompt' must be a string")
-            prompt_ids = list(engine.tokenizer.encode(prompt))
+            prompt_ids = list(prompt_tokenizer().encode(prompt))
             self._run(req, prompt_ids, chat=False)
 
         # -- Anthropic Messages API (the dialect Claude Code speaks) --
@@ -3391,7 +3400,7 @@ def make_handler(engine: Engine, api_key: str | None):
                 with contextlib.suppress(ValueError):
                     _apply_request_effort(engine, tkw, oc["effort"])
             conv = normalize_tool_messages(A.convert_messages(messages, req.get("system")))
-            return encode_messages(engine.tokenizer, conv, **tkw)
+            return encode_messages(prompt_tokenizer(), conv, **tkw)
 
         def _anthropic_prompt(self, req: dict):
             """(prompt_ids, None) or (None, error_response_already_sent)."""
@@ -3530,7 +3539,7 @@ def make_handler(engine: Engine, api_key: str | None):
                     return self._send_json(400, R.error_body(str(e)))
             try:
                 prompt_ids = encode_messages(
-                    engine.tokenizer, normalize_tool_messages(messages), **tkw)
+                    prompt_tokenizer(), normalize_tool_messages(messages), **tkw)
             except Exception as e:  # noqa: BLE001 — any template failure is a 400, not a crash
                 return self._send_json(400, R.error_body(f"could not apply chat template: {e}"))
             window = getattr(engine, "context_window", None)
